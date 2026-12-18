@@ -6,6 +6,8 @@ output: pdf_document
 ---
 
 ```{r}
+#prep
+
 library(tidyverse)
 library(Lahman)
 
@@ -38,7 +40,7 @@ df <- bat |>
   mutate(age = yearID - birthYear,
          years_exp = yearID - debut_year,
          lgID = factor(lgID)) |>
-  select(salary, AB, H, HR, RBI, BB, SO, SB, age, years_exp, lgID) |>
+  dplyr::select(salary, AB, H, HR, RBI, BB, SO, SB, age, years_exp, lgID) |>
   drop_na() |>
   filter(salary > 0, years_exp >= 0)
 
@@ -48,19 +50,11 @@ train <- df[idx, ]
 test  <- df[-idx, ]
 
 saveRDS(list(train = train, test = test), "data/split.rds")
-
-# Checks
-nrow(df)
-nrow(train); nrow(test)
-colSums(is.na(df))
-summary(df$salary)
 ```
 
 ```{r}
-debut_year = as.integer(substr(debut, 1, 4))
-```
+#boxcox
 
-```{r}
 library(tidyverse)
 library(MASS)   # load MASS BEFORE dplyr's select is needed; see note below
 
@@ -83,8 +77,9 @@ lambda_hat
 # 3. Correlations among numeric predictors (for the multicollinearity point)
 round(cor(train |> dplyr::select(-salary, -lgID)), 2)
 ```
-
 ```{r}
+#lasso
+
 library(tidyverse)
 library(glmnet)
 
@@ -99,26 +94,25 @@ y  <- log(train$salary)
 
 # 10-fold CV on the training data only
 cv <- cv.glmnet(X, y, alpha = 1, nfolds = 10)
-plot(cv)                      # CV error vs log(lambda)
+plot(cv)
 cv$lambda.min; cv$lambda.1se
-coef(cv, s = "lambda.1se")    # which predictors survive
+coef(cv, s = "lambda.1se")
 
 # Test predictions (log scale, then back to dollars)
 pred_log <- as.numeric(predict(cv, Xt, s = "lambda.min"))
 pred_usd <- exp(pred_log)
 
-# Test errors
 rmse_log <- sqrt(mean((log(test$salary) - pred_log)^2))
 rmse_usd <- sqrt(mean((test$salary - pred_usd)^2))
 mae_usd  <- mean(abs(test$salary - pred_usd))
 c(rmse_log = rmse_log, rmse_usd = rmse_usd, mae_usd = mae_usd)
 
-# Save predictions so all methods can be compared later
-dir.create("data", showWarnings = FALSE)
 saveRDS(list(log = pred_log, usd = pred_usd), "data/pred_lasso_log.rds")
 ```
 
 ```{r}
+#gam
+
 library(tidyverse)
 library(mgcv)
 
@@ -146,6 +140,8 @@ saveRDS(list(log = pred_log, usd = pred_usd), "data/pred_gam.rds")
 ```
 
 ```{r}
+#rf
+
 library(tidyverse)
 library(ranger)
 
@@ -198,6 +194,8 @@ saveRDS(list(usd = pred_raw), "data/pred_rf_raw.rds")
 ```
 
 ```{r}
+#compare
+
 library(tidyverse)
 
 d <- readRDS("data/split.rds")
