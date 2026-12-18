@@ -8,7 +8,7 @@ Lahman Baseball Database, accessed through the R package `Lahman` (version 14.0-
 Friendly M, Dalzell C, Monkman M, Murphy D (2026). Lahman: Sean 'Lahman' Baseball Database. R package version 14.0-0. https://CRAN.R-project.org/package=Lahman
 
 ## Where things are
-- `YOUR_FILE_NAME.Rmd`: all analysis code, in named chunks:
+- STAT4052.finalproject.Rmd: all analysis code, in named chunks:
   - `prep`: data preparation and 70/30 train/test split
   - `boxcox`: histograms, Box-Cox analysis, correlations
   - `lasso`: lasso regression
