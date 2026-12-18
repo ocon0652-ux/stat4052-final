@@ -1,0 +1,250 @@
+---
+title: "STAT4052_FinalProject"
+author: "Henry O'Connor"
+date: "2026-12-17"
+output: pdf_document
+---
+
+```{r}
+library(tidyverse)
+library(Lahman)
+
+set.seed(4052)
+dir.create("data", showWarnings = FALSE)
+
+# Batting: combine stints for players traded mid-season, keep hitters with 100+ AB
+bat <- Batting |>
+  filter(yearID >= 2010) |>
+  group_by(playerID, yearID) |>
+  summarise(across(c(AB, H, HR, RBI, BB, SO, SB), \(x) sum(x, na.rm = TRUE)),
+            lgID = first(lgID), .groups = "drop") |>
+  filter(AB >= 100)
+
+# Salaries: one row per player-season
+sal <- Salaries |>
+  group_by(playerID, yearID) |>
+  summarise(salary = sum(salary), .groups = "drop")
+
+# People: birth year and debut year (debut is a character column)
+ppl <- People |>
+  transmute(playerID,
+            birthYear,
+            debut_year = as.integer(substr(debut, 1, 4)))
+
+# Join everything and build predictors
+df <- bat |>
+  inner_join(sal, by = c("playerID", "yearID")) |>
+  inner_join(ppl, by = "playerID") |>
+  mutate(age = yearID - birthYear,
+         years_exp = yearID - debut_year,
+         lgID = factor(lgID)) |>
+  select(salary, AB, H, HR, RBI, BB, SO, SB, age, years_exp, lgID) |>
+  drop_na() |>
+  filter(salary > 0, years_exp >= 0)
+
+# Train/test split (70/30), done once
+idx <- sample(nrow(df), 0.7 * nrow(df))
+train <- df[idx, ]
+test  <- df[-idx, ]
+
+saveRDS(list(train = train, test = test), "data/split.rds")
+
+# Checks
+nrow(df)
+nrow(train); nrow(test)
+colSums(is.na(df))
+summary(df$salary)
+```
+
+```{r}
+debut_year = as.integer(substr(debut, 1, 4))
+```
+
+```{r}
+library(tidyverse)
+library(MASS)   # load MASS BEFORE dplyr's select is needed; see note below
+
+d <- readRDS("data/split.rds")
+train <- d$train
+
+# 1. Histograms of salary, raw and logged
+p1 <- ggplot(train, aes(salary)) + geom_histogram(bins = 40) +
+  labs(title = "Salary (raw)", x = "Salary (USD)")
+p2 <- ggplot(train, aes(log(salary))) + geom_histogram(bins = 40) +
+  labs(title = "Salary (log scale)", x = "log(Salary)")
+print(p1); print(p2)
+
+# 2. Box-Cox on a linear model fit to the training data
+fit <- lm(salary ~ ., data = train)
+bc <- boxcox(fit, lambda = seq(-0.5, 1, 0.05))
+lambda_hat <- bc$x[which.max(bc$y)]
+lambda_hat
+
+# 3. Correlations among numeric predictors (for the multicollinearity point)
+round(cor(train |> dplyr::select(-salary, -lgID)), 2)
+```
+
+```{r}
+library(tidyverse)
+library(glmnet)
+
+d <- readRDS("data/split.rds")
+train <- d$train; test <- d$test
+set.seed(4052)
+
+# Design matrices (log response); glmnet standardizes predictors by default
+X  <- model.matrix(log(salary) ~ ., train)[, -1]
+Xt <- model.matrix(log(salary) ~ ., test)[, -1]
+y  <- log(train$salary)
+
+# 10-fold CV on the training data only
+cv <- cv.glmnet(X, y, alpha = 1, nfolds = 10)
+plot(cv)                      # CV error vs log(lambda)
+cv$lambda.min; cv$lambda.1se
+coef(cv, s = "lambda.1se")    # which predictors survive
+
+# Test predictions (log scale, then back to dollars)
+pred_log <- as.numeric(predict(cv, Xt, s = "lambda.min"))
+pred_usd <- exp(pred_log)
+
+# Test errors
+rmse_log <- sqrt(mean((log(test$salary) - pred_log)^2))
+rmse_usd <- sqrt(mean((test$salary - pred_usd)^2))
+mae_usd  <- mean(abs(test$salary - pred_usd))
+c(rmse_log = rmse_log, rmse_usd = rmse_usd, mae_usd = mae_usd)
+
+# Save predictions so all methods can be compared later
+dir.create("data", showWarnings = FALSE)
+saveRDS(list(log = pred_log, usd = pred_usd), "data/pred_lasso_log.rds")
+```
+
+```{r}
+library(tidyverse)
+library(mgcv)
+
+d <- readRDS("data/split.rds")
+train <- d$train; test <- d$test
+
+# Smooth terms for the variables where nonlinearity is most likely
+gam_fit <- gam(log(salary) ~ s(years_exp) + s(age) + s(AB) + s(RBI) + s(BB) +
+                 s(HR) + s(SO) + s(SB) + s(H) + lgID,
+               data = train, method = "REML")
+
+summary(gam_fit)              # edf and p-values for each smooth
+plot(gam_fit, pages = 1, shade = TRUE)   # save this for the report
+
+# Test predictions
+pred_log <- as.numeric(predict(gam_fit, newdata = test))
+pred_usd <- exp(pred_log)
+
+rmse_log <- sqrt(mean((log(test$salary) - pred_log)^2))
+rmse_usd <- sqrt(mean((test$salary - pred_usd)^2))
+mae_usd  <- mean(abs(test$salary - pred_usd))
+c(rmse_log = rmse_log, rmse_usd = rmse_usd, mae_usd = mae_usd)
+
+saveRDS(list(log = pred_log, usd = pred_usd), "data/pred_gam.rds")
+```
+
+```{r}
+library(tidyverse)
+library(ranger)
+
+d <- readRDS("data/split.rds")
+train <- d$train; test <- d$test
+set.seed(4052)
+
+train_log <- train |> mutate(log_salary = log(salary)) |> dplyr::select(-salary)
+
+# 1. Tune mtry and min.node.size by OOB MSE (training data only)
+grid <- expand.grid(mtry = c(2, 3, 4, 6, 8, 10), min.node.size = c(1, 5, 10))
+grid$oob_mse <- NA
+for (i in seq_len(nrow(grid))) {
+  fit <- ranger(log_salary ~ ., data = train_log, num.trees = 500,
+                mtry = grid$mtry[i], min.node.size = grid$min.node.size[i],
+                seed = 4052)
+  grid$oob_mse[i] <- fit$prediction.error
+}
+grid |> arrange(oob_mse) |> head()
+best <- grid[which.min(grid$oob_mse), ]; best
+
+# 2. Final log-scale forest with permutation importance
+rf_log <- ranger(log_salary ~ ., data = train_log, num.trees = 1000,
+                 mtry = best$mtry, min.node.size = best$min.node.size,
+                 importance = "permutation", seed = 4052)
+
+imp <- sort(rf_log$variable.importance)
+par(mar = c(5, 6, 3, 1))
+barplot(imp, horiz = TRUE, las = 1, main = "Permutation importance (log salary)")
+
+pred_log <- predict(rf_log, data = test)$predictions
+pred_usd <- exp(pred_log)
+
+rmse_log <- sqrt(mean((log(test$salary) - pred_log)^2))
+rmse_usd <- sqrt(mean((test$salary - pred_usd)^2))
+mae_usd  <- mean(abs(test$salary - pred_usd))
+c(rmse_log = rmse_log, rmse_usd = rmse_usd, mae_usd = mae_usd)
+saveRDS(list(log = pred_log, usd = pred_usd), "data/pred_rf.rds")
+
+# 3. Untransformed forest (same tuning values), for the transformation comparison
+rf_raw <- ranger(salary ~ ., data = train, num.trees = 1000,
+                 mtry = best$mtry, min.node.size = best$min.node.size,
+                 seed = 4052)
+pred_raw <- predict(rf_raw, data = test)$predictions
+
+c(rmse_log_raw = sqrt(mean((log(test$salary) - log(pred_raw))^2)),
+  rmse_usd_raw = sqrt(mean((test$salary - pred_raw)^2)),
+  mae_usd_raw  = mean(abs(test$salary - pred_raw)))
+saveRDS(list(usd = pred_raw), "data/pred_rf_raw.rds")
+```
+
+```{r}
+library(tidyverse)
+
+d <- readRDS("data/split.rds")
+test <- d$test
+
+lasso  <- readRDS("data/pred_lasso_log.rds")
+gam    <- readRDS("data/pred_gam.rds")
+rf     <- readRDS("data/pred_rf.rds")
+rf_raw <- readRDS("data/pred_rf_raw.rds")
+
+# Baseline: predict the training median/mean for everyone
+train <- d$train
+base_log <- rep(mean(log(train$salary)), nrow(test))
+base_usd <- rep(mean(train$salary), nrow(test))
+
+metrics <- function(name, p_usd, p_log) {
+  tibble(Method = name,
+         RMSE_log = sqrt(mean((log(test$salary) - p_log)^2)),
+         RMSE_usd = sqrt(mean((test$salary - p_usd)^2)),
+         MAE_usd  = mean(abs(test$salary - p_usd)))
+}
+
+results <- bind_rows(
+  metrics("Baseline (train mean)", base_usd, base_log),
+  metrics("Lasso (log)",           lasso$usd, lasso$log),
+  metrics("GAM (log)",             gam$usd,   gam$log),
+  metrics("Random forest (log)",   rf$usd,    rf$log),
+  metrics("Random forest (raw)",   rf_raw$usd, log(rf_raw$usd))
+) |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+print(results)
+write_csv(results, "report/test_results.csv")
+
+# Predicted vs actual (log scale), one panel per method
+plot_df <- bind_rows(
+  tibble(Method = "Lasso",         actual = log(test$salary), pred = lasso$log),
+  tibble(Method = "GAM",           actual = log(test$salary), pred = gam$log),
+  tibble(Method = "Random forest", actual = log(test$salary), pred = rf$log)
+)
+
+p <- ggplot(plot_df, aes(pred, actual)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(slope = 1, intercept = 0, colour = "red") +
+  facet_wrap(~Method) +
+  labs(x = "Predicted log(salary)", y = "Actual log(salary)",
+       title = "Test set: predicted vs actual")
+print(p)
+ggsave("report/pred_vs_actual.png", p, width = 9, height = 3.5)
+```
+
